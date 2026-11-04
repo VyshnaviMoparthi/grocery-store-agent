@@ -1,0 +1,8 @@
+duckdb==2.0.0           # stock, sales, deliveries (stands in for the data warehouse + delivery cache)
+chromadb==1.5.9         # policy vector store
+google-genai==2.34.0    # Gemini chat + embeddings
+python-dotenv==1.2.4    # loads settings from .env (local)
+streamlit==1.66.1       # chat UI
+langfuse==5.1.0         # tracing, prompt management, scores
+pytest==9.2.0           # tests
+pysqlite3-binary; sys_platform == "linux"   # newer sqlite for Chroma on Linux servers

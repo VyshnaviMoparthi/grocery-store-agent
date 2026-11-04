@@ -1,0 +1,9 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+data/store.duckdb
+data/store.duckdb.wal
+data/chroma/
+.pytest_cache/
+.streamlit/secrets.toml
