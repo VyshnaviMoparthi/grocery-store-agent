@@ -143,6 +143,9 @@ def friendly_sources(tool_calls) -> list[str]:
 
 
 def render_details(msg, idx):
+    if not msg.get("grounded", True):
+        st.warning("Some figures in this answer couldn't be matched to the source data. "
+                   "Please double-check before acting on them.", icon="⚠️")
     sources = friendly_sources(msg.get("tool_calls") or [])
     if sources:
         st.caption("Source: " + "  |  ".join(sources))
@@ -153,6 +156,9 @@ def render_details(msg, idx):
         msg["feedback_sent"] = True
 
     if show_tech:  # developer / interview view
+        check = ("passed" if msg.get("grounded", True) else f"FAILED {msg.get('ungrounded')}") + \
+                (" (after one automatic rewrite)" if msg.get("repaired") else "")
+        st.caption(f"Fact check: {check}")
         if msg.get("tool_calls"):
             with st.expander("How I got this (technical)"):
                 for call in msg["tool_calls"]:
@@ -186,7 +192,8 @@ if question:
                 st.stop()
         show_text(res.answer)
         msg = {"role": "assistant", "content": res.answer, "tool_calls": res.tool_calls,
-               "trace_id": res.trace_id}
+               "trace_id": res.trace_id, "grounded": res.grounded, "ungrounded": res.ungrounded,
+               "repaired": res.repaired}
         st.session_state.messages.append(msg)
         st.session_state.history += history_turn(question, res.answer)
         render_details(msg, len(st.session_state.messages) - 1)

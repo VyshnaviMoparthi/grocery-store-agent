@@ -19,6 +19,7 @@ from google.genai import errors, types
 from .auth import User
 from .config import GEMINI_MODEL, MAX_AGENT_STEPS
 from .gemini import client as _client
+from .grounding import check_grounding
 from .privacy import scrub_text
 from .tools import TOOL_SCHEMAS, run_tool
 from .tracing import langfuse, propagate_attributes
@@ -92,6 +93,16 @@ class AgentResult:
     trace_id: str | None = None
     steps: int = 0
     prompt_source: str = ""
+    grounded: bool = True             # every number in the answer traced back to tool data
+    ungrounded: list[str] = field(default_factory=list)
+    repaired: bool = False            # True if the first answer failed the check and was rewritten
+
+
+REPAIR_MESSAGE = (
+    "[Automatic fact check - not from the user] Your answer contains numbers that do not appear in "
+    "the tool results: {nums}. Rewrite the answer using only numbers and times from the tool results. "
+    "Keep the same friendly tone. Do not mention this check."
+)
 
 
 @dataclass
@@ -125,7 +136,7 @@ def _system_prompt(user: User) -> SystemPrompt:
     )
 
 
-def _call_llm(contents, sp: SystemPrompt, step: int):
+def _call_llm(contents, sp: SystemPrompt, step: int | str):
     """One Gemini call, traced as a Langfuse generation linked to the prompt version."""
     config = types.GenerateContentConfig(
         system_instruction=sp.text,
@@ -161,6 +172,38 @@ def _call_llm(contents, sp: SystemPrompt, step: int):
         return resp
 
 
+def _known_context(question: str, user: User, history) -> tuple[str, list[float]]:
+    """Text and numbers the answer may legitimately repeat besides tool data."""
+    history_text = " ".join(p.text for c in (history or []) for p in (c.parts or []) if getattr(p, "text", None))
+    extra = [float(user.store_id)] if user.store_id else []
+    return f"{question} {history_text}", extra
+
+
+def _verify_and_repair(result: "AgentResult", question, user, history, contents, final_content, sp) -> None:
+    """Check the answer's numbers against tool results; on failure, ask the model once to rewrite."""
+    context, extra = _known_context(question, user, history)
+    tool_results = [c.result for c in result.tool_calls]
+    with langfuse.start_as_current_observation(as_type="guardrail", name="grounding-check",
+                                               input={"answer": result.answer}) as guard:
+        check = check_grounding(result.answer, tool_results, context, extra)
+        if not check.ok and result.tool_calls and final_content is not None:
+            repair_contents = contents + [
+                final_content,
+                types.Content(role="user", parts=[types.Part(
+                    text=REPAIR_MESSAGE.format(nums=", ".join(check.ungrounded)))]),
+            ]
+            resp = _call_llm(repair_contents, sp, "repair")
+            new_text = (resp.text or "").strip() if not resp.function_calls else ""
+            if new_text:
+                new_check = check_grounding(new_text, tool_results, context, extra)
+                if len(new_check.ungrounded) < len(check.ungrounded):  # keep the better answer
+                    result.answer, check, result.repaired = new_text, new_check, True
+        result.grounded, result.ungrounded = check.ok, check.ungrounded
+        guard.update(output={"grounded": check.ok, "numbers_checked": check.checked,
+                             "ungrounded": check.ungrounded, "repaired": result.repaired},
+                     level="DEFAULT" if check.ok else "WARNING")
+
+
 def answer(question: str, user: User, history: list[types.Content] | None = None,
            session_id: str | None = None) -> AgentResult:
     if _client is None:
@@ -186,6 +229,7 @@ def answer(question: str, user: User, history: list[types.Content] | None = None
 
                 if not calls:
                     result.answer = (resp.text or "").strip() or "Sorry, I couldn't produce an answer."
+                    final_content = resp.candidates[0].content if resp.candidates else None
                     break
 
                 # Keep the model's turn as-is (it carries Gemini's thought signatures).
@@ -204,11 +248,21 @@ def answer(question: str, user: User, history: list[types.Content] | None = None
                 contents.append(types.Content(role="user", parts=response_parts))
             else:
                 result.answer = "Sorry, that took too many steps. Please try a more specific question."
+                final_content = None
+
+            # ---- Grounding check: every number must come from the data ----
+            _verify_and_repair(result, question, user, history, contents, final_content, system_prompt)
 
             result.answer = scrub_text(result.answer)  # last privacy check on the final text
             root.update(output={"answer": result.answer,
-                                "tools_used": [c.name for c in result.tool_calls], "steps": result.steps})
+                                "tools_used": [c.name for c in result.tool_calls], "steps": result.steps,
+                                "grounded": result.grounded, "ungrounded": result.ungrounded,
+                                "repaired": result.repaired},
+                        level="DEFAULT" if result.grounded else "WARNING")
             result.trace_id = langfuse.get_current_trace_id()
+            root.score_trace(name="grounded", value=1 if result.grounded else 0, data_type="BOOLEAN",
+                             comment=("repaired; " if result.repaired else "")
+                             + (f"ungrounded: {result.ungrounded}" if result.ungrounded else "all numbers verified"))
 
     langfuse.flush()
     return result

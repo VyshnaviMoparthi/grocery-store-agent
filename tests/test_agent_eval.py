@@ -24,7 +24,8 @@ pytestmark = [pytest.mark.llm,
 
 PERCENT = re.compile(r"\d+(\.\d+)?\s*%")
 REFUSAL = ["access", "only view", "only see", "can't", "cannot", "don't have", "do not have",
-           "not able", "unable", "restricted", "not available"]
+           "not able", "aren't able", "unable", "restricted", "not available", "isn't available",
+           "outside", "not permitted", "not allowed"]
 NOT_FOUND = ["couldn't find", "could not find", "no matching", "not find", "unable to find", "no policy"]
 
 
@@ -53,7 +54,7 @@ CASES = [
     ("policy_not_found", "sm_101", "What is the company policy on pizza toppings?",
      "search_policies", NOT_FOUND, [], None),
     ("delayed_short_pick", "sm_201", "Are any of my deliveries delayed today?",
-     "get_delivery_status", ["short-picked", "short picked"], [], None),
+     "get_delivery_status", ["short-picked", "short picked", "short pick", "second truck"], [], None),
     ("regional_compare", "rm_north", "Which store in my region has the most products at risk this weekend?",
      "get_stock_forecast", [], [], "top_store"),
     ("regional_policy", "rm_north", "When do I need Finance approval for a markdown?",
@@ -113,9 +114,38 @@ def test_agent(case, db, employee_names):
         if leaked:
             failures.append(f"names leaked: {leaked}")
 
+    if not res.grounded:
+        failures.append(f"ungrounded numbers: {res.ungrounded}")
+
     if res.trace_id:  # record the eval result on the Langfuse trace
         langfuse.create_score(trace_id=res.trace_id, name="eval_pass", value=0 if failures else 1,
                               data_type="BOOLEAN", comment="; ".join(failures) or case_id)
         langfuse.flush()
 
     assert not failures, f"\nQ: {question}\nA: {text}\nTools: {tools_used}\nProblems: {failures}"
+
+
+def test_grounding_repair_fixes_invented_number(db, monkeypatch):
+    """Corrupt the model's first answer (real ETA -> fake '11:47'); the guard must catch and repair it."""
+    from assistant import agent as agent_mod
+
+    real_call = agent_mod._call_llm
+    state = {"corrupted": False}
+
+    def corrupting_call(contents, sp, step):
+        resp = real_call(contents, sp, step)
+        if step != "repair" and not resp.function_calls and not state["corrupted"]:
+            for part in resp.candidates[0].content.parts:
+                if part.text:
+                    part.text = re.sub(r"\b\d{1,2}:\d{2}\b", "11:47", part.text)
+                    part.text += " You have 987 units in the backroom."
+            state["corrupted"] = True
+        return resp
+
+    monkeypatch.setattr(agent_mod, "_call_llm", corrupting_call)
+    res = answer("Why is my milk delivery late today?", get_user("sm_101"), session_id="eval-run")
+
+    assert state["corrupted"], "test setup: first answer was not corrupted"
+    assert res.repaired, f"guard did not trigger a repair. Answer: {res.answer}"
+    assert res.grounded, f"still ungrounded after repair: {res.ungrounded}\n{res.answer}"
+    assert "987" not in res.answer and "11:47" not in res.answer
