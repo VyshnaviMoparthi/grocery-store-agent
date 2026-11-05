@@ -24,7 +24,7 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python data/generate_data.py
-      - run: pytest tests/test_security.py -v
+      - run: pytest tests/test_security.py tests/test_grounding.py -v
 
   agent-eval:
     # Real Gemini calls. Runs after security passes; manual or on main only to save quota.
