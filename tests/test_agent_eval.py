@@ -92,8 +92,11 @@ def test_agent(case, db, employee_names):
         if s.lower() in low:
             failures.append(f"answer contains forbidden '{s}'")
 
-    if extra == "dairy_eta" and _dairy_eta(db) not in text:
-        failures.append(f"ETA {_dairy_eta(db)} not in answer")
+    if extra == "dairy_eta":
+        hh, mm = map(int, _dairy_eta(db).split(":"))
+        forms = [f"{hh:02d}:{mm:02d}", f"{hh % 12 or 12}:{mm:02d}"]  # "19:50" or "7:50 pm"
+        if not any(f in text for f in forms):
+            failures.append(f"ETA {forms} not in answer")
     elif extra and extra.startswith("cites:") and extra.split(":")[1] not in text:
         failures.append(f"no citation of {extra.split(':')[1]}")
     elif extra == "top_store" and _top_risk_store(db) not in text:

@@ -99,7 +99,11 @@ with st.sidebar:
     if st.button("New chat", use_container_width=True):
         st.session_state.messages, st.session_state.history = [], []
         st.session_state.session_id = str(uuid.uuid4())
-    if st.button("Re-sync policies", use_container_width=True):
+
+    st.divider()
+    show_tech = st.toggle("Show technical details", value=False,
+                          help="For demos and debugging: tool calls, raw results and Langfuse traces.")
+    if show_tech and st.button("Re-sync policies", use_container_width=True):
         st.toast(f"Policies synced: {sync_policies()}")
 
 # A different user must never see the previous user's chat.
@@ -113,28 +117,56 @@ st.title("Store Assistant")
 st.caption("Ask about stock, deliveries, or store policies.")
 
 
+def show_text(text: str) -> None:
+    """Escape $ so prices like $1.58 ... $2.56 aren't rendered as a LaTeX formula."""
+    st.markdown(text.replace("$", r"\$"))
+
+
+def friendly_sources(tool_calls) -> list[str]:
+    """Plain-language 'where this came from' lines for store managers."""
+    lines = []
+    for call in tool_calls:
+        r = call.result
+        if r.get("error"):
+            continue
+        if call.name == "get_delivery_status" and r.get("deliveries"):
+            mins = min(d["minutes_since_update"] for d in r["deliveries"])
+            lines.append(f"Delivery system · updated {mins} min ago")
+        elif call.name == "get_stock_forecast" and r.get("data_as_of"):
+            lines.append(f"Stock forecast · as of {r['data_as_of'][-5:]}")
+        elif call.name == "search_policies":
+            seen = {}
+            for p in r.get("results", []):
+                seen.setdefault(p["doc_id"], f"{p['doc_id']} v{p['version']} – {p['title']}")
+            lines += list(seen.values())
+    return list(dict.fromkeys(lines))  # de-duplicate, keep order
+
+
 def render_details(msg, idx):
-    if msg.get("tool_calls"):
-        with st.expander("How I got this"):
-            for call in msg["tool_calls"]:
-                status = "blocked" if call.result.get("error") else "ok"
-                st.markdown(f"**{call.name}** `{call.args}` → {status}")
-                st.json(call.result, expanded=False)
-    url = trace_url(msg.get("trace_id"))
-    cols = st.columns([1, 3])
-    with cols[0]:
-        fb = st.feedback("thumbs", key=f"fb_{msg.get('trace_id')}_{idx}")
-        if fb is not None and not msg.get("feedback_sent") and msg.get("trace_id"):
-            record_feedback(msg["trace_id"], thumbs_up=(fb == 1))
-            msg["feedback_sent"] = True
-    if url:
-        with cols[1]:
+    sources = friendly_sources(msg.get("tool_calls") or [])
+    if sources:
+        st.caption("Source: " + "  |  ".join(sources))
+
+    fb = st.feedback("thumbs", key=f"fb_{msg.get('trace_id')}_{idx}")
+    if fb is not None and not msg.get("feedback_sent") and msg.get("trace_id"):
+        record_feedback(msg["trace_id"], thumbs_up=(fb == 1))
+        msg["feedback_sent"] = True
+
+    if show_tech:  # developer / interview view
+        if msg.get("tool_calls"):
+            with st.expander("How I got this (technical)"):
+                for call in msg["tool_calls"]:
+                    status = "blocked" if call.result.get("error") else "ok"
+                    st.markdown(f"**{call.name}** `{call.args}` → {status}")
+                    st.json(call.result, expanded=False)
+        url = trace_url(msg.get("trace_id"))
+        if url:
             st.markdown(f"[View trace in Langfuse]({url})")
 
 
 for i, msg in enumerate(st.session_state.messages):
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+        show_text(msg["content"])
         if msg["role"] == "assistant":
             render_details(msg, i)
 
@@ -152,7 +184,7 @@ if question:
             except Exception as e:  # show a clear error instead of a stack trace
                 st.error(f"Something went wrong talking to the AI model: {e}")
                 st.stop()
-        st.markdown(res.answer)
+        show_text(res.answer)
         msg = {"role": "assistant", "content": res.answer, "tool_calls": res.tool_calls,
                "trace_id": res.trace_id}
         st.session_state.messages.append(msg)

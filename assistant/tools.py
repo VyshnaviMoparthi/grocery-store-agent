@@ -61,12 +61,40 @@ def _in_list(values) -> str:
     return ", ".join("?" for _ in values)
 
 
+# ---- friendly formatting: so the LLM can say "7:50 pm" instead of "2026-11-04 19:50"
+def _clock(ts: str | None) -> str | None:
+    if not ts:
+        return None
+    dt = datetime.strptime(ts, "%Y-%m-%d %H:%M")
+    hour = dt.hour % 12 or 12
+    text = f"{hour}:{dt.minute:02d} {'am' if dt.hour < 12 else 'pm'}"
+    delta = (dt.date() - date.today()).days
+    return {0: text, 1: f"tomorrow {text}", -1: f"yesterday {text}"}.get(delta, f"{dt:%a %d %b} {text}")
+
+
+def _duration(minutes: int | None) -> str | None:
+    if not minutes or minutes <= 0:
+        return None
+    h, m = divmod(int(minutes), 60)
+    return f"{m} min" if h == 0 else (f"{h} h" if m == 0 else f"{h} h {m} min")
+
+
+def _day_name(iso_day: str | None) -> str | None:
+    if not iso_day:
+        return None
+    d = date.fromisoformat(iso_day)
+    delta = (d - date.today()).days
+    return {0: "today", 1: "tomorrow"}.get(delta, d.strftime("%A"))
+
+
 # --------------------------------------------------------------------------
 # Tool 1: stock & forecast
 # --------------------------------------------------------------------------
 def get_stock_forecast(user: User, store_id: int | None = None, category: str | None = None,
-                       product: str | None = None, only_at_risk: bool = True, limit: int = 15) -> dict:
+                       product: str | None = None, only_at_risk: bool | None = None, limit: int = 15) -> dict:
     limit = max(1, min(int(limit), 50))
+    if only_at_risk is None:  # "what runs out?" -> at-risk only; "tell me about milk" -> all matches
+        only_at_risk = not (product or category)
     with _connect() as con:
         stores = _allowed_stores(con, user, store_id)
 
@@ -112,7 +140,12 @@ def get_stock_forecast(user: User, store_id: int | None = None, category: str | 
             params + [limit]))
         computed_at = con.execute("SELECT MAX(computed_at) FROM forecast_summary").fetchone()[0]
 
+    for item in items:
+        item["runs_out"] = _day_name(item["est_stockout_date"]) or "lasts past Sunday"
+        item["next_delivery"] = _clock(item["next_delivery_eta"])
+
     result = {
+        "as_of_time": _clock(_json(computed_at)),
         "stores": stores,
         "total_matching": total,
         "count_by_store": by_store,  # full counts (items below is only the top `limit` rows)
@@ -166,6 +199,11 @@ def get_delivery_status(user: User, store_id: int | None = None, category: str |
             LIMIT 30
         """, params))
 
+    for d in items:
+        d["planned_time"] = _clock(d["planned_eta"])
+        d["eta_time"] = _clock(d["delivered_at"] or d["current_eta"])
+        d["late_by"] = _duration(d["minutes_late"])
+
     return scrub({"stores": stores, "day": target_day.isoformat(), "count": len(items), "deliveries": items})
 
 
@@ -195,8 +233,9 @@ TOOL_SCHEMAS = [
             "category": {"type": "string", "description": "Optional: Dairy, Bakery, Produce, Meat, Frozen, "
                                                           "Beverages, Snacks, Household"},
             "product": {"type": "string", "description": "Optional product keyword, e.g. 'milk'"},
-            "only_at_risk": {"type": "boolean", "description": "true = only items that run out before Monday "
-                                                               "(default). false = all matching items."},
+            "only_at_risk": {"type": "boolean", "description": "true = only items that run out before Monday. "
+                                                               "Leave empty: defaults to true for general "
+                                                               "questions, false when a product/category is given."},
             "limit": {"type": "integer", "description": "Max rows, default 15"},
         }},
     }},
